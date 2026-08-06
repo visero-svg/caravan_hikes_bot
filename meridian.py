@@ -141,6 +141,12 @@ async def cmd_form(message: types.Message, state: FSMContext):
         )
     )
 
+# ====================== ДЕЙСТВИЯ ПРИ СТАРТЕ ======================
+async def on_startup():
+    """Срабатывает один раз при холодном старте приложения"""
+    logger.info("🤖 Бот успешно инициализирован в контейнере Render.")
+    # При желании сюда можно добавить установку вебхука через bot.set_webhook()
+
 # ====================== ТОЧКА ВХОДА ДЛЯ SERVERLESS (WEBHOOK) ======================
 async def handler(event, context):
     global startup_done
@@ -149,28 +155,63 @@ async def handler(event, context):
     if not startup_done:
         await on_startup()
         startup_done = True
-
+        
     # 2. Валидация входящего тела
     body = event.get("body", "")
     if not body:
         return {"statusCode": 400, "body": "Empty body"}
-
+        
     try:
         # 3. Парсинг и обработка апдейта через aiogram 3.x
         data = json.loads(body)
         update = types.Update.model_validate(data, context={"bot": bot})
         await dp.feed_update(bot, update)
-        
     except Exception as e:
         logger.error(f"🔥 Ошибка обработки вебхука: {e}", exc_info=True)
         return {"statusCode": 200, "body": f"Error: {str(e)}"}
         
-    finally:
-        # 4. Критически важно: закрываем сессию, чтобы предотвратить таймаут (504)
-        await bot.session.close()
-
+    # ПРИМЕЧАНИЕ: На Render сессию бота (bot.session.close()) закрывать НЕЛЬЗЯ, 
+    # так как процесс работает постоянно, и при следующем сообщении бот упадет.
     return {"statusCode": 200, "body": "ok"}
 
+# ====================== ОБЕРТКА ДЛЯ ХОСТИНГА (RENDER) ======================
+async def render_http_to_serverless_adapter(request):
+    """Принимает обычный HTTP POST-запрос от Telegram и трансформирует его в формат event"""
+    try:
+        body_text = await request.text()
+    except Exception:
+        body_text = ""
+
+    # Имитируем структуру event из Яндекс.Облака
+    mock_event = {
+        "body": body_text,
+        "headers": dict(request.headers),
+        "queryStringParameters": dict(request.query)
+    }
+    mock_context = {}
+
+    # Вызываем ваш оригинальный обработчик
+    response_data = await handler(mock_event, mock_context)
+    
+    return web.Response(
+        text=response_data.get("body", "ok"), 
+        status=response_data.get("statusCode", 200)
+    )
+
+def run_render_server():
+    """Запуск веб-сервера на порту, назначенном платформой Render"""
+    app = web.Application()
+    
+    # Поддерживаем запросы как в корень, так и на путь /webhook
+    app.router.add_post('/', render_http_to_serverless_adapter)
+    app.router.add_post('/webhook', render_http_to_serverless_adapter)
+    
+    # Render автоматически передает порт в переменную окружения PORT
+    port = int(os.environ.get("PORT", 8080))
+    web.run_app(app, host="0.0.0.0", port=port)
+
+if __name__ == "__main__":
+    run_render_server()
 
 # ====================== ПОГОДА (Open-Meteo) ======================
 WEATHER_CODES = {
@@ -451,36 +492,3 @@ async def handle_publish(message: types.Message, state: FSMContext):
     await state.clear()
 
 
-# ====================== ПРАВИЛЬНАЯ ТОЧКА ВХОДА ДЛЯ SERVERLESS ======================
-
-async def on_startup():
-    try:
-        await bot.set_my_commands(BOT_COMMANDS)
-        logger.info("✅ Бот запущен, команды установлены")
-    except Exception as e:
-        logger.error(f"Ошибка при установке команд: {e}")
-
-async def handler(event, context):
-    global startup_done
-    
-    if not startup_done:
-        await on_startup()
-        startup_done = True
-
-    body = event.get("body", "")
-    if not body:
-        return {"statusCode": 400, "body": "Empty body"}
-
-    try:
-        data = json.loads(body)
-        # Валидация через метод Pydantic в aiogram 3.x
-        update = types.Update.model_validate(data, context={"bot": bot})
-        await dp.feed_update(bot, update)
-    except Exception as e:
-        logger.error(f"🔥 Ошибка обновления в вебхуке: {e}", exc_info=True)
-        return {"statusCode": 200, "body": f"Error: {str(e)}"}
-    finally:
-        # Сессия КРИТИЧЕСКИ ОБЯЗАТЕЛЬНО закрывается для исключения таймаутов (504)
-        await bot.session.close()
-
-    return {"statusCode": 200, "body": "ok"}
