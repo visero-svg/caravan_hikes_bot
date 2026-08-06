@@ -3,25 +3,31 @@ import json
 import logging
 import os
 from datetime import date, timedelta
-from urllib.parse import quote_plus
 from typing import List
+from urllib.parse import quote_plus
 
 import aiohttp
-from aiogram import Bot, Dispatcher, types, F
+from aiohttp import web  # Необходим для создания веб-сервера на Render
+
+from aiogram import Bot, Dispatcher, F, types
 from aiogram.filters import Command
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (
-    InlineKeyboardMarkup,
-    InlineKeyboardButton,
-    WebAppInfo,
     BotCommand,
+    ForceReply,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
     InputMediaPhoto,
     KeyboardButton,
     ReplyKeyboardMarkup,
     ReplyKeyboardRemove,
-    ForceReply
+    WebAppInfo,
 )
-from aiogram.fsm.context import FSMContext
-from aiogram.fsm.state import State, StatesGroup
+# Если вы решите в будущем отказаться от кастомного handler-а 
+# и использовать официальный метод интеграции aiogram с aiohttp:
+# from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
+
 
 # ====================== НАСТРОЙКА ЛОГИРОВАНИЯ ======================
 logging.basicConfig(level=logging.INFO)
