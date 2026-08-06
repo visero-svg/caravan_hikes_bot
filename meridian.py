@@ -3,7 +3,7 @@ import json
 import logging
 import os
 from datetime import date, timedelta
-from typing import List, Optional
+from typing import Optional
 from urllib.parse import quote_plus
 
 import aiohttp
@@ -18,7 +18,6 @@ from aiogram.types import (
     ForceReply,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
-    InputMediaPhoto,
     KeyboardButton,
     ReplyKeyboardMarkup,
     ReplyKeyboardRemove,
@@ -29,7 +28,7 @@ from aiogram.types import (
 # ====================== ЛОГИРОВАНИЕ ======================
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s"
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
 )
 logger = logging.getLogger(__name__)
 
@@ -41,11 +40,10 @@ if not BOT_TOKEN:
 
 WEB_APP_URL = os.getenv(
     "WEB_APP_URL",
-    "https://visero-svg.github.io/caravan_hikes_bot/Caravan_Hikes.html"
+    "https://visero-svg.github.io/caravan_hikes_bot/Caravan_Hikes.html",
 )
 
-# URL вашего сервиса на Render (без слэша в конце)
-# Пример: https://caravan-hikes-bot.onrender.com
+# Пример: https://caravan-hikes-bot.onrender.com  (без слэша в конце)
 WEBHOOK_BASE_URL = os.getenv("WEBHOOK_URL", "").rstrip("/")
 WEBHOOK_PATH = "/webhook"
 
@@ -82,22 +80,11 @@ class HikePublishState(StatesGroup):
 
 
 # ====================== HELPERS ======================
-def escape_html(text: str) -> str:
-    """Экранирование спецсимволов для Telegram HTML"""
-    if not text:
-        return ""
-    return (
-        text.replace("&", "&amp;")
-            .replace("<", "&lt;")
-            .replace(">", "&gt;")
-    )
-
-
 def create_google_calendar_link(
     title: str,
     start_date: str,
     n_days: int,
-    description: str = ""
+    description: str = "",
 ) -> str:
     try:
         start = date.today()
@@ -116,7 +103,11 @@ def create_google_calendar_link(
         start_str = start.strftime("%Y%m%d")
         end_str = end.strftime("%Y%m%d")
 
-        clean_title = (title.split("\n")[0][:100] if title else "Поход")
+        # Убираем HTML-теги из названия для календаря
+        clean_title = title
+        for tag in ("<b>", "</b>", "<i>", "</i>", "<u>", "</u>"):
+            clean_title = clean_title.replace(tag, "")
+        clean_title = clean_title.split("\n")[0][:100].strip() or "Поход"
         event_title = f"Поход: {clean_title}"
 
         link = (
@@ -125,11 +116,18 @@ def create_google_calendar_link(
             f"&dates={start_str}/{end_str}"
         )
         if description:
-            link += f"&details={quote_plus(description[:500])}"
+            # Для details тоже лучше без HTML
+            plain_desc = description
+            for tag in ("<b>", "</b>", "<i>", "</i>", "<u>", "</u>"):
+                plain_desc = plain_desc.replace(tag, "")
+            # Упрощаем ссылки: оставляем только текст
+            import re
+            plain_desc = re.sub(r'<a\s+href=["\'][^"\']*["\'][^>]*>(.*?)</a>', r'\1', plain_desc, flags=re.I)
+            link += f"&details={quote_plus(plain_desc[:500])}"
 
         return link
     except Exception as e:
-        logger.error(f"❌ Ошибка генерации ссылки календаря: {e}", exc_info=True)
+        logger.error(f"❌ Ошибка генерации ссылки календаря: {e}", exp_info=True)
         return "https://calendar.google.com"
 
 
@@ -167,7 +165,7 @@ WEATHER_CODES = {
 LOCATION_KEYBOARD = ReplyKeyboardMarkup(
     keyboard=[[KeyboardButton(text="Отправить местоположение 📍", request_location=True)]],
     resize_keyboard=True,
-    one_time_keyboard=True
+    one_time_keyboard=True,
 )
 
 
@@ -178,12 +176,14 @@ async def cmd_start(message: types.Message):
     await message.answer(
         "👋 Привет! Я бот для публикации походов.\n\n"
         "Нажми кнопку ниже или используй /form",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
-            InlineKeyboardButton(
-                text="Открыть форму 🚀",
-                web_app=WebAppInfo(url=WEB_APP_URL)
-            )
-        ]])
+        reply_markup=InlineKeyboardMarkup(
+            inline_keyboard=[[
+                InlineKeyboardButton(
+                    text="Открыть форму 🚀",
+                    web_app=WebAppInfo(url=WEB_APP_URL),
+                )
+            ]]
+        ),
     )
 
 
@@ -197,12 +197,14 @@ async def cmd_form(message: types.Message, state: FSMContext):
     await message.answer(
         "Нажмите кнопку ниже для открытия формы.",
         reply_markup=ReplyKeyboardMarkup(
-            keyboard=[[KeyboardButton(
-                text="Открыть форму 🚀",
-                web_app=WebAppInfo(url=WEB_APP_URL)
-            )]],
-            resize_keyboard=True
-        )
+            keyboard=[[
+                KeyboardButton(
+                    text="Открыть форму 🚀",
+                    web_app=WebAppInfo(url=WEB_APP_URL),
+                )
+            ]],
+            resize_keyboard=True,
+        ),
     )
 
 
@@ -210,7 +212,7 @@ async def cmd_form(message: types.Message, state: FSMContext):
 async def cmd_weather(message: types.Message):
     await message.answer(
         "Отправьте ваше местоположение, чтобы получить прогноз погоды на 5 дней.",
-        reply_markup=LOCATION_KEYBOARD
+        reply_markup=LOCATION_KEYBOARD,
     )
 
 
@@ -281,7 +283,7 @@ async def handle_location(message: types.Message):
     await message.answer(
         weather_text,
         parse_mode="HTML",
-        reply_markup=ReplyKeyboardRemove()
+        reply_markup=ReplyKeyboardRemove(),
     )
 
 
@@ -320,7 +322,7 @@ async def cmd_testpublish(message: types.Message):
                     test_msg = await bot.send_message(
                         chat.id,
                         "🧪 Тест прав бота",
-                        parse_mode="HTML"
+                        parse_mode="HTML",
                     )
                     await test_msg.delete()
                     report += "✅ Тест отправка + удаление — ОК!\n"
@@ -339,7 +341,7 @@ async def cmd_testpublish(message: types.Message):
     final_report = "\n".join(results)
     await message.answer(
         f"📋 <b>Проверка завершена</b>\n\n{final_report}",
-        parse_mode="HTML"
+        parse_mode="HTML",
     )
 
 
@@ -348,7 +350,7 @@ async def cmd_testpublish(message: types.Message):
 async def send_post(
     chat_id: str,
     text: str,
-    photo_file_id: Optional[str] = None
+    photo_file_id: Optional[str] = None,
 ) -> bool:
     """Отправляет пост в канал. Возвращает True при успехе."""
     try:
@@ -357,14 +359,14 @@ async def send_post(
                 chat_id=chat_id,
                 photo=photo_file_id,
                 caption=text,
-                parse_mode="HTML"
+                parse_mode="HTML",
             )
         else:
             await bot.send_message(
                 chat_id=chat_id,
                 text=text,
                 parse_mode="HTML",
-                disable_web_page_preview=True
+                disable_web_page_preview=True,
             )
         return True
     except Exception as e:
@@ -389,29 +391,32 @@ async def handle_web_app(message: types.Message, state: FSMContext):
         await message.answer("❌ Текст пустой.")
         return
 
-    # Ограничиваем длину под лимит подписи Telegram
-    if len(raw_text) > 800:
-        raw_text = raw_text[:797] + "..."
+    # Ограничиваем длину под лимит подписи Telegram (~1024 символа с HTML)
+    if len(raw_text) > 900:
+        raw_text = raw_text[:897] + "..."
 
-    safe_text = escape_html(raw_text)
+    # ВАЖНО:
+    # Текст из Web App уже содержит HTML (<b>, <a href="..."> и т.д.).
+    # Его НЕЛЬЗЯ пропускать через escape_html — иначе форматирование слетит.
+    post_body = raw_text
 
-    calendar_title = "Поход: " + (raw_text.split("\n")[0][:50])
+    calendar_title = raw_text.split("\n")[0][:80]
     calendar_link = create_google_calendar_link(
         title=calendar_title,
         start_date=payload.get("startDate"),
         n_days=payload.get("nDays", 1),
-        description=raw_text
+        description=raw_text,
     )
 
     footer = (
-        "\n\n<a href='https://t.me/velotravelru'>Официальный чат велогруппы Меридиан</a>"
+        '\n\n<a href="https://t.me/velotravelru">Официальный чат велогруппы Меридиан</a>'
         "\n#veloMERIDIAN"
     )
     cal_button = f'\n\n<a href="{calendar_link}">📅 Добавить в Google Calendar</a>'
 
-    post_html = safe_text + footer + cal_button
+    post_html = post_body + footer + cal_button
 
-    # Сохраняем готовый пост в FSM
+    # Сохраняем готовый HTML-пост в FSM
     await state.update_data(post_html=post_html)
     await state.set_state(HikePublishState.waiting_for_photos)
 
@@ -421,12 +426,12 @@ async def handle_web_app(message: types.Message, state: FSMContext):
         f"{post_html}\n\n"
         f"=========================\n"
         f"▲ <b>КАК ОПУБЛИКОВАТЬ:</b> ▲\n"
-        f"1. Прикрепите <b>одно фото</b> к этому сообщению (ответом)\n"
-        f"   или просто отправьте любой текст — пост уйдёт без фото.\n"
+        f"1. Прикрепите <b>одно фото</b> (ответом на это сообщение)\n"
+        f"   или отправьте любой текст — пост уйдёт без фото.\n"
         f"2. Можно просто написать «ок» или «публикуем».",
         reply_markup=ForceReply(selective=True),
         parse_mode="HTML",
-        disable_web_page_preview=True
+        disable_web_page_preview=True,
     )
 
 
@@ -490,7 +495,7 @@ async def on_startup(app: web.Application = None):
         try:
             await bot.set_webhook(
                 url=webhook_url,
-                drop_pending_updates=True
+                drop_pending_updates=True,
             )
             logger.info(f"✅ Webhook установлен: {webhook_url}")
         except Exception as e:
@@ -514,7 +519,7 @@ async def on_shutdown(app: web.Application = None):
         logger.error(f"Ошибка при закрытии сессии: {e}")
 
 
-# ====================== AIOHTTP ADAPTER ======================
+# ====================== AIOHTTP ======================
 
 async def telegram_webhook_handler(request: web.Request) -> web.Response:
     """Принимает обновления от Telegram"""
@@ -528,14 +533,13 @@ async def telegram_webhook_handler(request: web.Request) -> web.Response:
         await dp.feed_update(bot=bot, update=update)
     except Exception as e:
         logger.error(f"🔥 Ошибка обработки обновления: {e}", exc_info=True)
-        # Telegram ожидает 200, даже при ошибке обработки
         return web.Response(text="ok", status=200)
 
     return web.Response(text="ok", status=200)
 
 
 async def health_check(request: web.Request) -> web.Response:
-    """Простой health-check для Render"""
+    """Health-check для Render"""
     return web.Response(text="Bot is alive", status=200)
 
 
@@ -545,7 +549,7 @@ def create_app() -> web.Application:
     app.router.add_get("/", health_check)
     app.router.add_get("/health", health_check)
     app.router.add_post(WEBHOOK_PATH, telegram_webhook_handler)
-    app.router.add_post("/", telegram_webhook_handler)  # на всякий случай
+    app.router.add_post("/", telegram_webhook_handler)
 
     app.on_startup.append(on_startup)
     app.on_shutdown.append(on_shutdown)
