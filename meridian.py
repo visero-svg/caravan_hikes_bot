@@ -3,14 +3,16 @@ import json
 import logging
 import os
 import re
+import time
 from datetime import date, timedelta
-from typing import Optional
+from typing import Any, Awaitable, Callable, Dict, Optional
 from urllib.parse import quote_plus
+from redis.asyncio import Redis
 
 import aiohttp
 from aiohttp import web
 
-from aiogram import Bot, Dispatcher, F, types
+from aiogram import BaseMiddleware, Bot, Dispatcher, F, types
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -35,6 +37,8 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+_raw_limit = os.getenv("MESSAGE_LIMIT_SECONDS", "86400").strip()
+MESSAGE_LIMIT_SECONDS = int(_raw_limit) if _raw_limit.isdigit() and int(_raw_limit) > 0 else 86400
 
 # ====================== CONFIG ======================
 BOT_TOKEN = os.getenv("BOT_TOKEN")
@@ -43,7 +47,7 @@ if not BOT_TOKEN:
 
 WEB_APP_URL = os.getenv(
     "WEB_APP_URL",
-    "https://visero-svg.github.io/caravan_hikes_bot/Caravan_Hikes.html",
+    "https://visero-svg.github.io/caravan_official_bot/Caravan_Hikes.html",
 )
 
 WEBHOOK_BASE_URL = os.getenv("WEBHOOK_URL", "").rstrip("/")
@@ -65,11 +69,28 @@ CHANNELS = [
     if ch.strip()
 ]
 
+try:
+    FORBIDDEN_USER_IDS = {
+        int(uid.strip())
+        for uid in os.getenv("FORBIDDEN_USER_IDS", "").split(",")
+        if uid.strip()
+    }
+except ValueError:
+    logger.error("❌ Ошибка парсинга FORBIDDEN_USER_IDS.")
+    FORBIDDEN_USER_IDS = set()
+
 if not ALLOWED_USER_IDS:
     logger.warning("⚠️ ALLOWED_USER_IDS пуст — доступ будет закрыт для всех.")
 if not CHANNELS:
     logger.warning("⚠️ CHANNELS пуст — публикация никуда не пойдёт.")
 
+logger.info(f"Загружены FORBIDDEN_USER_IDS: {FORBIDDEN_USER_IDS}")
+
+BLOCKED_USER_IDS = {
+    int(uid.strip())
+    for uid in os.getenv("BLOCKED_USER_IDS", "").split(",")
+    if uid.strip().isdigit()
+}
 
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
@@ -78,7 +99,78 @@ dp = Dispatcher()
 class HikePublishState(StatesGroup):
     waiting_for_photos = State()
 
+redis_url = os.getenv("REDIS_URL")
+if not redis_url:
+    raise RuntimeError("Переменная окружения REDIS_URL не задана в настройках Render!")
 
+redis = Redis.from_url(redis_url, decode_responses=True)
+
+# ====================== AUTO-DELETE ======================
+
+# 1. Сначала объявляем сам класс
+class AutoDeleteMiddleware(BaseMiddleware):
+    def __init__(self, is_edit: bool = False):
+        self.is_edit = is_edit
+
+    async def __call__(
+        self,
+        handler: Callable[[types.TelegramObject, Dict[str, Any]], Awaitable[Any]],
+        event: types.TelegramObject,
+        data: Dict[str, Any],
+    ) -> Any:
+        if not isinstance(event, types.Message) or not event.from_user:
+            return await handler(event, data)
+
+        user = event.from_user
+        user_id = user.id
+
+        # Полное удаление любых сообщений из BLOCKED_USER_IDS
+        if user_id in BLOCKED_USER_IDS:
+            try:
+                await event.delete()
+                logger.info(f"🚫 [ПОЛНЫЙ БЛОК] Удалено сообщение от {format_user(user)}")
+            except Exception as e:
+                logger.error(f"❌ Ошибка при полном удалении от {user_id}: {e}")
+            return
+
+        # Лимит 1 сообщение в 24 часа для FORBIDDEN_USER_IDS
+        if user_id in FORBIDDEN_USER_IDS:
+            if self.is_edit:
+                try:
+                    await event.delete()
+                    logger.info(f"✏️ [РЕДАКТИРОВАНИЕ] Удалено сообщение от {format_user(user)}")
+                except Exception as e:
+                    logger.error(f"❌ Ошибка удаления редактирования от {user_id}: {e}")
+                return
+
+            redis_key = f"msg_limit:{user_id}"
+            is_allowed = await redis.set(
+                redis_key, "1", ex=MESSAGE_LIMIT_SECONDS, nx=True
+            )
+
+            if not is_allowed:
+                ttl = await redis.ttl(redis_key)
+                try:
+                    await event.delete()
+                    logger.info(
+                        f"⏳ [ЛИМИТ] Удалено сообщение от {format_user(user)}. "
+                        f"Осталось ждать: {ttl} сек."
+                    )
+                except Exception as e:
+                    logger.error(f"❌ Ошибка удаления по лимиту от {user_id}: {e}")
+                return
+            else:
+                logger.info(f"✅ [ПРОПУЩЕНО] Разрешено сообщение от {format_user(user)}. Таймер на 24ч запущен.")
+
+        return await handler(event, data)
+
+
+# 2. И только ПОСЛЕ класса регистрируем его в диспетчере (убедитесь, что старые дубли этих строк выше удалены)
+dp.message.outer_middleware(AutoDeleteMiddleware(is_edit=False))
+dp.edited_message.outer_middleware(AutoDeleteMiddleware(is_edit=True))
+
+
+# ====================== HELPERS ======================
 def create_google_calendar_link(
     title: str,
     start_date: str,
@@ -141,6 +233,7 @@ LOCATION_KEYBOARD = ReplyKeyboardMarkup(
 )
 
 
+# ====================== COMMANDS ======================
 @dp.message(Command("start"))
 async def cmd_start(message: types.Message):
     await message.answer(
@@ -266,49 +359,71 @@ async def cmd_testpublish(message: types.Message):
         return
 
     if not CHANNELS:
-        await message.answer("⚠️ Список каналов пуст (CHANNELS).")
+        await message.answer("⚠️ Список чатов пуст (CHANNELS).")
         return
 
-    await message.answer("🔍 Проверяю права публикации в каналах...")
+    await message.answer("🔍 Проверяю права бота в чатах...")
     bot_me = await bot.get_me()
     results = []
 
     for ch in CHANNELS:
-        report = f"📢 <b>Канал</b>: <code>{ch}</code>\n"
+        report = f"📢 <b>Чат</b>: <code>{ch}</code>\n"
         try:
             chat = await bot.get_chat(ch)
-            report += f"✅ Чат: {chat.title or chat.username or '—'}\n"
+            report += f"✅ Название: {chat.title or chat.username or '—'} (тип: <code>{chat.type}</code>)\n"
             member = await bot.get_chat_member(chat.id, bot_me.id)
+
             if member.status == "administrator":
                 report += "✅ Бот — администратор\n"
-                can_post = getattr(member, "can_post_messages", False)
-                can_media = getattr(member, "can_send_media_messages", True)
                 can_delete = getattr(member, "can_delete_messages", False)
-                report += f" • Публиковать: {'✅' if can_post else '❌'}\n"
-                report += f" • Медиа: {'✅' if can_media else '❌'}\n"
-                report += f" • Удалять: {'✅' if can_delete else '⚠️'}\n"
-                if can_post:
+                report += f" • Право на удаление (API): {'✅' if can_delete else '❌'}\n"
+
+                if chat.type == "channel":
+                    can_post = getattr(member, "can_post_messages", False)
+                    report += f" • Публиковать посты: {'✅' if can_post else '❌'}\n"
+                    can_send = can_post
+                else:
+                    if chat.type == "supergroup" and can_delete:
+                        report += " • Удаление чужих сообщений: ✅ Доступно (супергруппа)\n"
+                    elif chat.type == "group":
+                        report += " • Удаление чужих сообщений: ❌ Недоступно (обычная группа, нужна супергруппа)\n"
+                    else:
+                        report += " • Удаление чужих сообщений: ❌ Нет права can_delete_messages\n"
+                    can_send = True
+
+                if can_send:
                     test_msg = await bot.send_message(chat.id, "🧪 Тест прав бота", parse_mode="HTML")
-                    await test_msg.delete()
-                    report += "✅ Тест отправка + удаление — ОК!\n"
+                    if can_delete:
+                        await test_msg.delete()
+                        report += "✅ Тест отправка + удаление — ОК!\n"
+                    else:
+                        report += "⚠️ Сообщение отправлено, но удалить его бот не смог (нет прав).\n"
             else:
                 report += f"❌ Статус: {member.status} (не админ)\n"
         except Exception as e:
             err = str(e).lower()
             if "not found" in err or "forbidden" in err:
-                report += "❌ Бот не добавлен в канал или указан неверный ID/username\n"
+                report += "❌ Бот не добавлен в чат или указан неверный ID\n"
             else:
                 report += f"❌ Ошибка API: {str(e)[:120]}\n"
         results.append(report)
         await asyncio.sleep(0.25)
 
-    await message.answer("📋 <b>Проверка завершена</b>\n\n" + "\n".join(results), parse_mode="HTML")
+    await message.answer(
+        "📋 <b>Проверка завершена</b>\n\n" + "\n".join(results),
+        parse_mode="HTML",
+    )
 
-
+# ====================== PUBLICATION ======================
 async def send_post(chat_id: str, text: str, photo_file_id: Optional[str] = None) -> bool:
     try:
         if photo_file_id:
-            await bot.send_photo(chat_id=chat_id, photo=photo_file_id, caption=text, parse_mode="HTML")
+            await bot.send_photo(
+                chat_id=chat_id,
+                photo=photo_file_id,
+                caption=text,
+                parse_mode="HTML",
+            )
         else:
             await bot.send_message(
                 chat_id=chat_id,
@@ -339,8 +454,13 @@ async def handle_web_app(message: types.Message, state: FSMContext):
         await message.answer("❌ Текст пустой.")
         return
 
-    if len(raw_text) > 900:
-        raw_text = raw_text[:897] + "..."
+    # Полный текст для календаря (без обрезки)
+    full_text_for_calendar = re.sub(r"<[^>]+>", "", raw_text)
+
+    # Текст для Telegram (с лимитом подписи ~1024)
+    post_text = raw_text
+    if len(post_text) > 900:
+        post_text = post_text[:897] + "..."
 
     calendar_title = re.sub(r"<[^>]+>", "", raw_text.split("\n")[0])[:80].strip() or "Поход"
     start_date = payload.get("startDate") or date.today().isoformat()
@@ -359,14 +479,14 @@ async def handle_web_app(message: types.Message, state: FSMContext):
         "\n#veloMERIDIAN"
     )
     cal_button = f'\n\n<a href="{safe_calendar_link}">📅 Добавить в Google Calendar</a>'
-    post_html = raw_text + footer + cal_button
+    post_html = post_text + footer + cal_button
 
     await state.update_data(
         post_html=post_html,
         hike_title=calendar_title,
         hike_start_date=start_date,
         hike_days=n_days,
-        hike_description=re.sub(r"<[^>]+>", "", raw_text)[:500],
+        hike_description=full_text_for_calendar,  # полный текст в календарь
     )
     await state.set_state(HikePublishState.waiting_for_photos)
 
@@ -438,6 +558,7 @@ async def handle_publish(message: types.Message, state: FSMContext):
     await state.clear()
 
 
+# ====================== WEBHOOK ======================
 async def on_startup(app: web.Application = None):
     try:
         await bot.set_my_commands(BOT_COMMANDS)
@@ -506,5 +627,8 @@ def main():
 if __name__ == "__main__":
     main()
 
+
+if __name__ == "__main__":
+    main()
 
 
