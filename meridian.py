@@ -1,11 +1,13 @@
 import asyncio
+import html
 import json
 import logging
 import os
 import re
 from datetime import date, timedelta
+from html.parser import HTMLParser
 from typing import Any, Awaitable, Callable, Dict, Optional
-from urllib.parse import quote_plus
+from urllib.parse import quote_plus, urlencode
 
 import aiohttp
 from aiohttp import web
@@ -15,18 +17,17 @@ from aiogram import BaseMiddleware, Bot, Dispatcher, F, types
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
+from aiogram.fsm.storage.redis import RedisStorage
 from aiogram.types import (
     BotCommand,
     BufferedInputFile,
     ForceReply,
     KeyboardButton,
     ReplyKeyboardMarkup,
-    ReplyKeyboardRemove,
     WebAppInfo,
 )
 
 from calendar_storage import add_hike, get_calendar_file, update_calendar_html
-
 
 logging.basicConfig(
     level=logging.INFO,
@@ -35,17 +36,19 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 _raw_limit = os.getenv("MESSAGE_LIMIT_SECONDS", "86400").strip()
-MESSAGE_LIMIT_SECONDS = int(_raw_limit) if _raw_limit.isdigit() and int(_raw_limit) > 0 else 86400
+MESSAGE_LIMIT_SECONDS = (
+    int(_raw_limit) if _raw_limit.isdigit() and int(_raw_limit) > 0 else 86400
+)
 
 # ====================== CONFIG ======================
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 if not BOT_TOKEN:
     raise ValueError("❌ Критическая ошибка: переменная окружения BOT_TOKEN не найдена!")
 
-WEB_APP_URL = os.getenv(
-    "WEB_APP_URL",
-    "https://visero-svg.github.io/caravan_official_bot/Caravan_Hikes.html",
+DEFAULT_WEB_APP_URL = (
+    "https://github.com/visero-svg/caravan_hikes_bot/Caravan_Hikes.html"
 )
+WEB_APP_URL = os.getenv("WEB_APP_URL", DEFAULT_WEB_APP_URL)
 
 WEBHOOK_BASE_URL = os.getenv("WEBHOOK_URL", "").rstrip("/")
 WEBHOOK_PATH = "/webhook"
@@ -89,9 +92,6 @@ if not CHANNELS:
 
 logger.info(f"Загружены FORBIDDEN_USER_IDS: {FORBIDDEN_USER_IDS}")
 
-bot = Bot(token=BOT_TOKEN)
-dp = Dispatcher()
-
 
 class HikePublishState(StatesGroup):
     waiting_for_photos = State()
@@ -102,13 +102,120 @@ if not redis_url:
     raise RuntimeError("Переменная окружения REDIS_URL не задана в настройках Render!")
 
 redis = Redis.from_url(redis_url, decode_responses=True)
+storage = RedisStorage(redis=redis)
 
-
+bot = Bot(token=BOT_TOKEN)
+dp = Dispatcher(storage=storage)
 # ====================== HELPERS ======================
 def format_user(user: types.User) -> str:
     name = user.full_name or "—"
     uname = f"@{user.username}" if user.username else "без username"
     return f"{name} ({uname}, id={user.id})"
+
+
+def strip_html(text: str) -> str:
+    """Убирает HTML-теги."""
+    return re.sub(r"<[^>]+>", "", text or "")
+
+
+class VisibleHTMLTruncator(HTMLParser):
+    """
+    Обрезает HTML строго по количеству видимых символов (не считая URL в href)
+    и корректно закрывает все открытые теги.
+    """
+
+    def __init__(self, max_visible_len: int):
+        super().__init__(convert_charrefs=True)
+        self.max_len = max_visible_len
+        self.visible_len = 0
+        self.out = []
+        self.open_tags = []
+        self.truncated = False
+
+    def handle_starttag(self, tag, attrs):
+        if self.truncated:
+            return
+        attrs_str = "".join(
+            f' {k}="{html.escape(v or "", quote=True)}"' for k, v in attrs
+        )
+        self.out.append(f"<{tag}{attrs_str}>")
+        if tag not in ("br", "hr", "img"):
+            self.open_tags.append(tag)
+
+    def handle_endtag(self, tag):
+        if self.truncated:
+            return
+        if tag in self.open_tags:
+            while self.open_tags:
+                t = self.open_tags.pop()
+                self.out.append(f"</{t}>")
+                if t == tag:
+                    break
+
+    def handle_data(self, data):
+        if self.truncated:
+            return
+        rem = self.max_len - self.visible_len
+        if len(data) <= rem:
+            self.out.append(html.escape(data))
+            self.visible_len += len(data)
+        else:
+            cut = max(0, rem - 3)
+            self.out.append(html.escape(data[:cut].rstrip()) + "...")
+            self.visible_len = self.max_len
+            self.truncated = True
+
+    def get_html(self) -> str:
+        while self.open_tags:
+            self.out.append(f"</{self.open_tags.pop()}>")
+        return "".join(self.out)
+
+
+def truncate_visible_html(raw_html: str, max_visible_len: int) -> str:
+    parser = VisibleHTMLTruncator(max_visible_len)
+    parser.feed(raw_html)
+    return parser.get_html()
+
+
+def create_google_calendar_link(
+    title: str,
+    start_date: str,
+    n_days: int,
+    description: str = "",
+) -> str:
+    """
+    Генерирует ссылку на создание события в Google Calendar (title + dates).
+    """
+    try:
+        start = date.today()
+        if start_date and str(start_date).strip():
+            try:
+                start = date.fromisoformat(str(start_date).strip())
+            except ValueError:
+                logger.warning(f"⚠️ Неверный формат даты: {start_date}")
+
+        try:
+            n_days = max(1, int(n_days) if str(n_days).strip() else 1)
+        except (ValueError, TypeError):
+            n_days = 1
+
+        end = start + timedelta(days=n_days)
+        start_str = start.strftime("%Y%m%d")
+        end_str = end.strftime("%Y%m%d")
+
+        clean_title = strip_html(title)
+        clean_title = clean_title.split("\n")[0][:80].strip() or "Поход"
+        event_title = f"Поход: {clean_title}"
+
+        base_url = "https://www.google.com/calendar/render?action=TEMPLATE"
+        return (
+            f"{base_url}"
+            f"&text={quote_plus(event_title)}"
+            f"&dates={start_str}/{end_str}"
+        )
+    except Exception as e:
+        logger.error(f"❌ Ошибка генерации ссылки календаря: {e}", exc_info=True)
+        return "https://" + "https://google.com"
 
 
 # ====================== REPLY-КЛАВИАТУРА ======================
@@ -164,7 +271,9 @@ class AutoDeleteMiddleware(BaseMiddleware):
             if self.is_edit:
                 try:
                     await event.delete()
-                    logger.info(f"✏️ [РЕДАКТИРОВАНИЕ] Удалено сообщение от {format_user(user)}")
+                    logger.info(
+                        f"✏️ [РЕДАКТИРОВАНИЕ] Удалено сообщение от {format_user(user)}"
+                    )
                 except Exception as e:
                     logger.error(f"❌ Ошибка удаления редактирования от {user_id}: {e}")
                 return
@@ -185,56 +294,17 @@ class AutoDeleteMiddleware(BaseMiddleware):
                 except Exception as e:
                     logger.error(f"❌ Ошибка удаления по лимиту от {user_id}: {e}")
                 return
-            else:
-                logger.info(
-                    f"✅ [ПРОПУЩЕНО] Разрешено сообщение от {format_user(user)}. "
-                    f"Таймер на {MESSAGE_LIMIT_SECONDS}с запущен."
-                )
+
+            logger.info(
+                f"✅ [ПРОПУЩЕНО] Разрешено сообщение от {format_user(user)}. "
+                f"Таймер на {MESSAGE_LIMIT_SECONDS}с запущен."
+            )
 
         return await handler(event, data)
 
 
 dp.message.outer_middleware(AutoDeleteMiddleware(is_edit=False))
 dp.edited_message.outer_middleware(AutoDeleteMiddleware(is_edit=True))
-
-
-def create_google_calendar_link(
-    title: str,
-    start_date: str,
-    n_days: int,
-    description: str = "",
-) -> str:
-    try:
-        start = date.today()
-        if start_date and str(start_date).strip():
-            try:
-                start = date.fromisoformat(str(start_date).strip())
-            except ValueError:
-                logger.warning(f"⚠️ Неверный формат даты: {start_date}")
-
-        try:
-            n_days = max(1, int(n_days) if str(n_days).strip() else 1)
-        except (ValueError, TypeError):
-            n_days = 1
-
-        end = start + timedelta(days=n_days)
-        start_str = start.strftime("%Y%m%d")
-        end_str = end.strftime("%Y%m%d")
-
-        clean_title = re.sub(r"<[^>]+>", "", title or "")
-        clean_title = clean_title.split("\n")[0][:100].strip() or "Поход"
-        event_title = f"Поход: {clean_title}"
-
-        return (
-            f"https://www.google.com/calendar/render?action=TEMPLATE"
-            f"&text={quote_plus(event_title)}"
-            f"&dates={start_str}/{end_str}"
-        )
-    except Exception as e:
-        logger.error(f"❌ Ошибка генерации ссылки календаря: {e}", exc_info=True)
-        return "https://calendar.google.com"
-
-
 BOT_COMMANDS = [
     BotCommand(command="start", description="Запустить бота"),
     BotCommand(command="form", description="Открыть форму создания похода"),
@@ -256,6 +326,14 @@ WEATHER_CODES = {
 
 # ====================== ОБЩАЯ ЛОГИКА ПОГОДЫ / КАЛЕНДАРЯ ======================
 async def send_weather_request(message: types.Message):
+    if message.chat.type != "private":
+        await message.answer(
+            "📍 Запрос геолокации доступен только в личном чате с ботом.\n"
+            "Напишите боту в личку и нажмите «Погода 🌤».",
+            reply_markup=MAIN_KEYBOARD,
+        )
+        return
+
     await message.answer(
         "Отправьте ваше местоположение, чтобы получить прогноз погоды на 5 дней.",
         reply_markup=LOCATION_KEYBOARD,
@@ -278,7 +356,10 @@ async def send_calendar_file(message: types.Message):
             reply_markup=MAIN_KEYBOARD,
         )
     else:
-        await message.answer("❌ Не удалось получить календарь.", reply_markup=MAIN_KEYBOARD)
+        await message.answer(
+            "❌ Не удалось получить календарь.",
+            reply_markup=MAIN_KEYBOARD,
+        )
 
 
 # ====================== COMMANDS ======================
@@ -321,16 +402,25 @@ async def handle_location(message: types.Message):
     lat = message.location.latitude
     lon = message.location.longitude
 
+    weather_base = "https://" + "https://open-meteo.com" + "/v1/forecast"
+    weather_params = urlencode(
+        {
+            "latitude": lat,
+            "longitude": lon,
+            "current": (
+                "temperature_2m,apparent_temperature,weather_code,"
+                "cloud_cover,precipitation,wind_speed_10m"
+            ),
+            "daily": (
+                "weather_code,temperature_2m_max,temperature_2m_min,"
+                "precipitation_sum,precipitation_probability_max,cloud_cover_mean"
+            ),
+            "timezone": "auto",
+        }
+    )
+    url = f"{weather_base}?{weather_params}"
+
     async with aiohttp.ClientSession() as session:
-        url = (
-            f"https://api.open-meteo.com/v1/forecast?"
-            f"latitude={lat}&longitude={lon}"
-            f"&current=temperature_2m,apparent_temperature,weather_code,"
-            f"cloud_cover,precipitation,wind_speed_10m"
-            f"&daily=weather_code,temperature_2m_max,temperature_2m_min,"
-            f"precipitation_sum,precipitation_probability_max,cloud_cover_mean"
-            f"&timezone=auto"
-        )
         try:
             timeout = aiohttp.ClientTimeout(total=10)
             async with session.get(url, timeout=timeout) as resp:
@@ -387,7 +477,10 @@ async def cmd_testpublish(message: types.Message):
         return
 
     if not CHANNELS:
-        await message.answer("⚠️ Список чатов пуст (CHANNELS).", reply_markup=MAIN_KEYBOARD)
+        await message.answer(
+            "⚠️ Список чатов пуст (CHANNELS).",
+            reply_markup=MAIN_KEYBOARD,
+        )
         return
 
     await message.answer("🔍 Проверяю права бота в чатах...")
@@ -398,7 +491,10 @@ async def cmd_testpublish(message: types.Message):
         report = f"📢 <b>Чат</b>: <code>{ch}</code>\n"
         try:
             chat = await bot.get_chat(ch)
-            report += f"✅ Название: {chat.title or chat.username or '—'} (тип: <code>{chat.type}</code>)\n"
+            report += (
+                f"✅ Название: {chat.title or chat.username or '—'} "
+                f"(тип: <code>{chat.type}</code>)\n"
+            )
             member = await bot.get_chat_member(chat.id, bot_me.id)
 
             if member.status == "administrator":
@@ -414,18 +510,25 @@ async def cmd_testpublish(message: types.Message):
                     if chat.type == "supergroup" and can_delete:
                         report += " • Удаление чужих сообщений: ✅ Доступно (супергруппа)\n"
                     elif chat.type == "group":
-                        report += " • Удаление чужих сообщений: ❌ Недоступно (обычная группа, нужна супергруппа)\n"
+                        report += (
+                            " • Удаление чужих сообщений: ❌ Недоступно "
+                            "(обычная группа, нужна супергруппа)\n"
+                        )
                     else:
                         report += " • Удаление чужих сообщений: ❌ Нет права can_delete_messages\n"
                     can_send = True
 
                 if can_send:
-                    test_msg = await bot.send_message(chat.id, "🧪 Тест прав бота", parse_mode="HTML")
+                    test_msg = await bot.send_message(
+                        chat.id, "🧪 Тест прав бота", parse_mode="HTML"
+                    )
                     if can_delete:
                         await test_msg.delete()
                         report += "✅ Тест отправка + удаление — ОК!\n"
                     else:
-                        report += "⚠️ Сообщение отправлено, но удалить его бот не смог (нет прав).\n"
+                        report += (
+                            "⚠️ Сообщение отправлено, но удалить его бот не смог (нет прав).\n"
+                        )
             else:
                 report += f"❌ Статус: {member.status} (не админ)\n"
         except Exception as e:
@@ -442,10 +545,12 @@ async def cmd_testpublish(message: types.Message):
         parse_mode="HTML",
         reply_markup=MAIN_KEYBOARD,
     )
-
-
 # ====================== PUBLICATION ======================
-async def send_post(chat_id: str, text: str, photo_file_id: Optional[str] = None) -> bool:
+async def send_post(
+    chat_id: str,
+    text: str,
+    photo_file_id: Optional[str] = None,
+) -> bool:
     try:
         if photo_file_id:
             await bot.send_photo(
@@ -484,13 +589,11 @@ async def handle_web_app(message: types.Message, state: FSMContext):
         await message.answer("❌ Текст пустой.", reply_markup=MAIN_KEYBOARD)
         return
 
-    full_text_for_calendar = re.sub(r"<[^>]+>", "", raw_text)
-
-    post_text = raw_text
-    if len(post_text) > 900:
-        post_text = post_text[:897] + "..."
-
-    calendar_title = re.sub(r"<[^>]+>", "", raw_text.split("\n")[0])[:80].strip() or "Поход"
+    full_text_for_calendar = strip_html(raw_text)
+    calendar_title = (
+        strip_html(payload.get("title") or raw_text.split("\n")[0])[:80].strip()
+        or "Поход"
+    )
     start_date = payload.get("startDate") or date.today().isoformat()
     n_days = payload.get("nDays", 1)
 
@@ -498,35 +601,46 @@ async def handle_web_app(message: types.Message, state: FSMContext):
         title=calendar_title,
         start_date=start_date,
         n_days=n_days,
-        description=raw_text,
     )
     safe_calendar_link = calendar_link.replace("&", "&amp;")
 
+    chat_url = "https://" + "t.me" + "/KARAVAN_Velo"
     footer = (
         '\n\n<a href="https://t.me/velotravelru">Официальный чат велогруппы Меридиан</a>'
         "\n#veloMERIDIAN"
     )
     cal_button = f'\n\n<a href="{safe_calendar_link}">📅 Добавить в Google Calendar</a>'
-    post_html = post_text + footer + cal_button
+
+    # Видимая длина footer + cal_button = ~88 символов (длина URL в href не считается).
+    # Для единого поста с фото (лимит Telegram 1024) оставляем 920 символов под текст:
+    caption_body = truncate_visible_html(raw_text, max_visible_len=920)
+    caption_html = caption_body + footer + cal_button
+
+    # Для публикации без фото сохраняем полный текст без обрезки (лимит 4096):
+    full_body = truncate_visible_html(raw_text, max_visible_len=3950)
+    full_post_html = full_body + footer + cal_button
 
     await state.update_data(
-        post_html=post_html,
+        caption_html=caption_html,
+        full_post_html=full_post_html,
         hike_title=calendar_title,
         hike_start_date=start_date,
         hike_days=n_days,
         hike_description=full_text_for_calendar,
+        hike_meeting=strip_html(payload.get("meeting") or ""),
+        hike_leader=strip_html(payload.get("leader") or ""),
+        hike_distance=str(payload.get("distance") or ""),
     )
     await state.set_state(HikePublishState.waiting_for_photos)
 
     await message.answer(
-        f"📝 <b>Макет вашего поста:</b>\n"
+        f"📝 <b>Макет вашего поста (версия с фото):</b>\n"
         f"=========================\n\n"
-        f"{post_html}\n\n"
+        f"{caption_html}\n\n"
         f"=========================\n"
         f"▲ <b>КАК ОПУБЛИКОВАТЬ:</b> ▲\n"
-        f"1. Прикрепите <b>одно фото</b> (ответом на это сообщение)\n"
-        f"   или отправьте любой текст — пост уйдёт без фото.\n"
-        f"2. Можно просто написать «ок» или «публикуем».",
+        f"1. Прикрепите <b>одно фото</b> — пост уйдёт единым сообщением с картинкой.\n"
+        f"2. Или напишите «ок» — пост уйдёт без фото (полный текст без сокращений).",
         reply_markup=ForceReply(selective=True),
         parse_mode="HTML",
         disable_web_page_preview=True,
@@ -541,7 +655,11 @@ async def handle_publish(message: types.Message, state: FSMContext):
         return
 
     data = await state.get_data()
-    post_html = data.get("post_html")
+    photo_file_id = message.photo[-1].file_id if message.photo else None
+    post_html = (
+        data.get("caption_html") if photo_file_id else data.get("full_post_html")
+    )
+
     if not post_html:
         await message.answer(
             "❌ Данные поста потеряны. Откройте форму заново.",
@@ -549,8 +667,6 @@ async def handle_publish(message: types.Message, state: FSMContext):
         )
         await state.clear()
         return
-
-    photo_file_id = message.photo[-1].file_id if message.photo else None
 
     if not CHANNELS:
         await message.answer(
@@ -576,9 +692,9 @@ async def handle_publish(message: types.Message, state: FSMContext):
                 date_str=data.get("hike_start_date") or date.today().isoformat(),
                 title=data.get("hike_title") or "Поход",
                 description=data.get("hike_description") or "",
-                meeting="",
-                leader="",
-                distance_km="",
+                meeting=data.get("hike_meeting") or "",
+                leader=data.get("hike_leader") or "",
+                distance_km=data.get("hike_distance") or "",
                 days=int(data.get("hike_days") or 1),
             )
         except Exception as e:
